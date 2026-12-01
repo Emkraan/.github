@@ -56,6 +56,15 @@ name: reusable-automerge
 #   schedule (safety-net sweep) + workflow_dispatch (manual "unstick now")
 # NOT check_suite: GitHub creates no workflow runs from GITHUB_TOKEN-triggered events,
 # so check_suite.completed never fires for Actions CI.
+# OPTIONAL, for a repo with a required check that is NOT an Actions workflow of its own (the
+# Eir review App's `eir-review`, required by the eir-review-gate ruleset on
+# build-standards-core): check_run [completed]. That check completes after the repo's own CI
+# and no workflow_run fires for it, so a PR whose last required check is eir-review sat
+# BLOCKED until the twice daily sweep (build-standards-core#405, 2026-12-01: green and
+# CLEAN at 15:04 UTC, unmerged for hours). A check_run run is created by the App, not by
+# GITHUB_TOKEN, so GitHub does start it. Only eir-review wakes the job (the job `if` below):
+# every other check_run is skipped before a runner is taken. The candidate PR comes from
+# check_run.pull_requests, else the open PR at check_run.head_sha.
 
 on:
   workflow_call:
@@ -75,6 +84,9 @@ on:
 
 jobs:
   automerge:
+    # A caller that listens to check_run is woken only by the Eir review check; every other
+    # event this job is called for is unchanged.
+    if: github.event_name != 'check_run' || github.event.check_run.name == 'eir-review'
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
       # Hard requirement: a merge by any other identity skips every push-triggered deploy
@@ -290,6 +302,14 @@ jobs:
                 const open = await github.paginate(github.rest.pulls.list, {owner, repo, state: 'open', per_page: 100});
                 numbers = open.filter(p => p.head.sha === run.head_sha).map(p => p.number);
                 core.info(numbers.length ? `head_sha matched #${numbers.join(', #')}` : `no open PR at ${run.head_sha}`);
+              }
+            } else if (context.eventName === 'check_run') {
+              const cr = context.payload.check_run;
+              numbers = (cr.pull_requests || []).map(p => p.number);
+              if (numbers.length === 0 && cr.head_sha) {
+                const open = await github.paginate(github.rest.pulls.list, {owner, repo, state: 'open', per_page: 100});
+                numbers = open.filter(p => p.head.sha === cr.head_sha).map(p => p.number);
+                core.info(numbers.length ? `check ${cr.name}: head_sha matched #${numbers.join(', #')}` : `check ${cr.name}: no open PR at ${cr.head_sha}`);
               }
             } else if (context.eventName === 'schedule' || context.eventName === 'workflow_dispatch') {
               // Safety-net sweep: every open non-draft PR. Recovers anything stranded with no
