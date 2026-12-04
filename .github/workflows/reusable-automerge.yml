@@ -42,6 +42,14 @@ name: reusable-automerge
 # permission would let any repo's workflow rewrite CI (and reach every secret) org-wide.
 # If the App token cannot be minted the job FAILS loudly; there is no GITHUB_TOKEN fallback.
 #
+# AUTHOR GATE (Emkraan/homelab-stacks#4959 AGENT-01, operator-approved 2026-12-03): on PUBLIC repos
+# a PR merges unattended only for the operator (cmarko89) or App/bot logins. The org ruleset
+# pr-into-main-public requires one approving review and pins the `ci` check to the integration that
+# reports it, so a fork PR can no longer satisfy its own required check; this workflow posts that
+# review as the deploy-bot App for allowlisted authors (bots and the operator keep auto-merging),
+# and every other author (outside collaborators, fork contributors) waits for a human approval.
+# Private repos are unchanged (their ruleset still requires 0 approvals and never sees fork PRs).
+#
 # POST-MERGE GUARD: after every merge this job performs, and on every sweep for PRs merged
 # in the last 24h, the merge actor is verified. If a PR was merged by anyone other than the
 # deploy-bot App as github-actions (so its merge push started no workflows), every
@@ -328,7 +336,7 @@ jobs:
 
             const Q = `query($o:String!,$r:String!,$n:Int!){ repository(owner:$o,name:$r){
               mergeQueue{ id }
-              pullRequest(number:$n){ id number isDraft state merged isInMergeQueue mergeStateStatus mergeable headRefOid }
+              pullRequest(number:$n){ id number isDraft state merged isInMergeQueue mergeStateStatus mergeable headRefOid author{ login } }
             } }`;
             const ROLLUP = `query($o:String!,$r:String!,$n:Int!){ repository(owner:$o,name:$r){ pullRequest(number:$n){
               commits(last:1){ nodes{ commit{ oid statusCheckRollup{ contexts(first:100){ nodes{
@@ -378,11 +386,47 @@ jobs:
               return {pr: data.repository.pullRequest, hasQueue: !!data.repository.mergeQueue};
             }
 
+            // ---- Author gate (AGENT-01, Emkraan/homelab-stacks#4959). GitHub cannot key the
+            // ruleset's required approval on the PR author, so this workflow supplies the approval
+            // for allowlisted authors (the operator and App/bot logins) as the deploy-bot App:
+            // bots and the operator keep auto-merging unattended (operator decision 2026-12-03),
+            // every other author must collect a human approval that the pr-into-main-public
+            // ruleset then enforces at merge. GitHub logins cannot contain '[', so the '[bot]'
+            // suffix is a reliable App/bot marker. An unreadable repo visibility fails closed
+            // (treated as public). The App cannot approve its own PRs; those wait for a human.
+            let visibility = null;
+            async function isPublicRepo() {
+              if (visibility === null) {
+                try { visibility = (await github.rest.repos.get({owner, repo})).data.visibility === 'public'; }
+                catch (e) { core.warning(`repo visibility unreadable (${e.message}); treating as public (fail closed)`); visibility = true; }
+              }
+              return visibility;
+            }
+            async function approvalCount(n, author) {
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {owner, repo, pull_number: n, per_page: 100});
+              const latest = new Map();
+              for (const r of reviews) if (r.user) latest.set(r.user.login, r.state);
+              let count = 0;
+              for (const [login, state] of latest) if (state === 'APPROVED' && login !== author) count++;
+              return count;
+            }
+
             for (const n of numbers) {
               const {pr, hasQueue} = await readPr(n);
               if (!pr || pr.state !== 'OPEN' || pr.merged) { core.info(`#${n}: not an open PR`); continue; }
               if (pr.isDraft) { core.info(`#${n}: draft, skipping`); continue; }
               if (pr.isInMergeQueue) { core.info(`#${n}: already in merge queue`); continue; }
+              if (await isPublicRepo()) {
+                const author = pr.author ? pr.author.login : '';
+                const allowlisted = author === 'cmarko89' || (author.endsWith('[bot]') && author !== appLogin);
+                if (await approvalCount(pr.number, author) === 0) {
+                  if (!allowlisted) { core.info(`#${n}: author ${author || '(unknown)'} is not on the public-automerge allowlist and no approving review yet; leaving for a human`); continue; }
+                  try {
+                    await github.rest.pulls.createReview({owner, repo, pull_number: pr.number, event: 'APPROVE', body: 'Automated approval for allowlisted author (reusable-automerge, AGENT-01)'});
+                    core.info(`#${n}: approved as ${appLogin} (author ${author} allowlisted)`);
+                  } catch (e) { core.warning(`#${n}: auto-approval refused (${e.message}); leaving for a human`); continue; }
+                }
+              }
               const r = await readiness(pr);
               core.info(`#${n}: mergeStateStatus=${pr.mergeStateStatus} ready=${r.ready} (${r.why})`);
 
