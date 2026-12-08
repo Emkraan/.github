@@ -336,7 +336,7 @@ jobs:
 
             const Q = `query($o:String!,$r:String!,$n:Int!){ repository(owner:$o,name:$r){
               mergeQueue{ id }
-              pullRequest(number:$n){ id number isDraft state merged isInMergeQueue mergeStateStatus mergeable headRefOid author{ login } }
+              pullRequest(number:$n){ id number isDraft state merged isInMergeQueue mergeStateStatus mergeable headRefOid author{ __typename login } }
             } }`;
             const ROLLUP = `query($o:String!,$r:String!,$n:Int!){ repository(owner:$o,name:$r){ pullRequest(number:$n){
               commits(last:1){ nodes{ commit{ oid statusCheckRollup{ contexts(first:100){ nodes{
@@ -418,7 +418,10 @@ jobs:
               if (pr.isInMergeQueue) { core.info(`#${n}: already in merge queue`); continue; }
               if (await isPublicRepo()) {
                 const author = pr.author ? pr.author.login : '';
-                const allowlisted = author === 'cmarko89' || (author.endsWith('[bot]') && author !== appLogin);
+                // GraphQL returns a bot's login WITHOUT the [bot] suffix (renovate, emkraan-claudius), so key on
+                // __typename too, and compare against the App's slug as well as its [bot] login.
+                const isBot = (pr.author && pr.author.__typename === 'Bot') || author.endsWith('[bot]');
+                const allowlisted = author === 'cmarko89' || (isBot && author !== appLogin && author !== appSlug);
                 if (await approvalCount(pr.number, author) === 0) {
                   if (!allowlisted) { core.info(`#${n}: author ${author || '(unknown)'} is not on the public-automerge allowlist and no approving review yet; leaving for a human`); continue; }
                   try {
