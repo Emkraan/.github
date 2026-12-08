@@ -1,0 +1,60 @@
+name: reusable-fork-sync
+
+# Fleet implementation of the fork upstream sync (apollo docs/standards/fork-upstream-sync-standard.md).
+# A fork calls this from a thin `fork-sync.yml`. The `sync` job opens a PR that merges the newest
+# upstream release (or an agent:eir issue on a conflict); the `release` job tags the next
+# `<upstream tag>-emkraan.<n>` after a sync PR merges. Both run as the emkraan-deploy-bot App so
+# pushes start CI and tag pushes start the fork's release build (a GITHUB_TOKEN push starts nothing).
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: 'sync or release'
+        type: string
+        required: true
+      app-client-id:
+        description: Deploy-bot GitHub App client id (org variable DEPLOY_APP_ID).
+        type: string
+        required: true
+      scripts-ref:
+        description: Ref of Emkraan/.github that holds scripts/fork-sync.py.
+        type: string
+        default: main
+    secrets:
+      app-private-key:
+        description: Deploy-bot GitHub App private key (org secret DEPLOY_APP_PRIVATE_KEY).
+        required: true
+
+jobs:
+  fork-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint deploy-bot app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+      - uses: actions/checkout@v7
+        with:
+          repository: Emkraan/.github
+          ref: ${{ inputs.scripts-ref }}
+          path: .fork-sync-scripts
+          token: ${{ steps.app-token.outputs.token }}
+      - name: Run fork-sync
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          git --version
+          git config user.name "emkraan-fork-sync"
+          git config user.email "fork-sync@emkraan.com"
+          python3 .fork-sync-scripts/scripts/fork-sync.py "$MODE"
