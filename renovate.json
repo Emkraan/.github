@@ -256,6 +256,18 @@
       ],
       "depNameTemplate": "ruff",
       "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "description": "The shared gate's ruff pin (reusable-pr-check.yml input ruff-version default). Callers that pass their own ruff-version carry the same literal; Eir ruff_fleet_sync reads the form `ruff-version: X.Y.Z` so a lagging gate or caller is a checked fact, not a silent one.",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/reusable-pr-check\\.yml$/"
+      ],
+      "matchStrings": [
+        "ruff-version:\\n\\s+description: \"[^\"]*\"\\n\\s+type: string\\n\\s+default: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
+      ],
+      "depNameTemplate": "ruff",
+      "datasourceTemplate": "pypi"
     }
   ]
 }
