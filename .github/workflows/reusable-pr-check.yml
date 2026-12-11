@@ -31,6 +31,14 @@ on:
         description: "Exact ruff version (python tooling standard)."
         type: string
         default: "0.17.7"
+      ruff-exclude:
+        description: "Space separated paths ruff skips (vendored or upstream code only). Empty: none."
+        type: string
+        default: ""
+      dash-exclude:
+        description: "Space separated glob patterns the no-dash check skips (upstream text such as a forked CHANGELOG). Empty: none."
+        type: string
+        default: ""
       commit-checks:
         description: "Run the Conventional Commit PR title, commitlint, attribution and identity checks (pull_request only)."
         type: boolean
@@ -148,23 +156,31 @@ jobs:
         if: ${{ inputs.ruff }}
         env:
           RUFF_VERSION: ${{ inputs.ruff-version }}
+          RUFF_EXCLUDE: ${{ inputs.ruff-exclude }}
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/ruff-venv"
           "$RUNNER_TEMP/ruff-venv"/bin/pip install --quiet "ruff==${RUFF_VERSION}"
           "$RUNNER_TEMP/ruff-venv"/bin/ruff --version
-          "$RUNNER_TEMP/ruff-venv"/bin/ruff check .
-          "$RUNNER_TEMP/ruff-venv"/bin/ruff format --check .
+          excl=()
+          for p in $RUFF_EXCLUDE; do excl+=(--extend-exclude "$p"); done
+          "$RUNNER_TEMP/ruff-venv"/bin/ruff check "${excl[@]}" .
+          "$RUNNER_TEMP/ruff-venv"/bin/ruff format --check "${excl[@]}" .
 
       - name: No em dashes
+        env:
+          DASH_EXCLUDE: ${{ inputs.dash-exclude }}
         run: |
           python3 - << 'PYEOF'
-          import sys, pathlib
+          import fnmatch, os, sys, pathlib
+          EXCLUDE = os.environ.get('DASH_EXCLUDE', '').split()
           DASHES = '–—―'
           SKIP = {'.git', '.github', 'node_modules', '__pycache__', 'dist', 'build', '.venv', 'vendor', 'target'}
           found = False
           for path in sorted(pathlib.Path('.').rglob('*.md')):
               if any(p in SKIP for p in path.parts):
+                  continue
+              if any(fnmatch.fnmatch(path.as_posix(), pat) for pat in EXCLUDE):
                   continue
               try:
                   lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
