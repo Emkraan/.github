@@ -1,36 +1,35 @@
 name: CI
 
+# Thin caller. The base PR gate (issue declaration, gitleaks, ruff, no dashes) lives once in
+# Emkraan/.github/.github/workflows/reusable-pr-check.yml (standard: apollo
+# docs/standards/github-repo-standard.md Section 7). Repo-specific jobs go here and join the local
+# `ci` job, because the required status check is the bare context `ci`. `edited` re-runs the gate
+# when the PR body changes.
 on:
   pull_request:
     branches: [main]
+    types: [opened, edited, synchronize, reopened]
   merge_group:
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
+  base:
+    uses: Emkraan/.github/.github/workflows/reusable-pr-check.yml@main
+    with:
+      runs-on: '["ubuntu-latest"]'
+
   ci:
     name: ci
+    needs: [base]
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - name: No em dashes
-        run: |
-          python3 - << 'PYEOF'
-          import sys, pathlib
-          DASHES = '–—―'
-          SKIP = {'.git', '.github', 'node_modules', '__pycache__', 'dist', 'build', '.venv', 'vendor', 'target'}
-          found = False
-          for path in sorted(pathlib.Path('.').rglob('*.md')):
-              if any(p in SKIP for p in path.parts):
-                  continue
-              try:
-                  lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
-              except Exception as e:
-                  print(f'::warning::Could not read {path}: {e}')
-                  continue
-              for lineno, line in enumerate(lines, 1):
-                  if any(ch in line for ch in DASHES):
-                      print(f'::error file={path},line={lineno}::Em/en dash found. Use a hyphen, comma, or colon.')
-                      found = True
-          if found:
-              sys.exit(1)
-          PYEOF
+      - name: Report pass
+        if: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+        run: echo "All checks passed"
+      - name: Report fail
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
