@@ -28,8 +28,12 @@ from pathlib import Path
 MANIFEST = ".fork.json"
 
 
-def sh(*cmd: str, check: bool = True, cwd: str | None = None, inp: str | None = None) -> str:
-    r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, input=inp)
+def sh(
+    *cmd: str, check: bool = True, cwd: str | None = None, inp: str | None = None
+) -> str:
+    r = subprocess.run(
+        cmd, capture_output=True, text=True, cwd=cwd, input=inp, check=False
+    )
     if check and r.returncode != 0:
         sys.exit(f"command failed: {' '.join(cmd)}\n{r.stdout}\n{r.stderr}")
     return r.stdout.strip() if r.returncode == 0 else (r.stdout + r.stderr).strip()
@@ -61,19 +65,41 @@ def latest_upstream(m: dict) -> str:
 
 
 def fetch_tag(m: dict, tag: str) -> str:
-    sh("git", "fetch", "--no-tags", "--depth=1", f"https://github.com/{m['upstream']}.git",
-       f"refs/tags/{tag}:refs/upstream/{tag}")
+    sh(
+        "git",
+        "fetch",
+        "--no-tags",
+        "--depth=1",
+        f"https://github.com/{m['upstream']}.git",
+        f"refs/tags/{tag}:refs/upstream/{tag}",
+    )
     return sh("git", "rev-parse", f"refs/upstream/{tag}^{{commit}}")
 
 
 def plan(m: dict) -> dict:
     latest = latest_upstream(m)
-    return {"upstream": m["upstream"], "base_tag": m["base_tag"], "latest": latest,
-            "behind": latest != m["base_tag"]}
+    return {
+        "upstream": m["upstream"],
+        "base_tag": m["base_tag"],
+        "latest": latest,
+        "behind": latest != m["base_tag"],
+    }
 
 
 def open_pr_exists(branch: str) -> bool:
-    out = sh("gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number", "--jq", "length")
+    out = sh(
+        "gh",
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--state",
+        "open",
+        "--json",
+        "number",
+        "--jq",
+        "length",
+    )
     return out not in ("", "0")
 
 
@@ -90,15 +116,31 @@ def sync(m: dict) -> int:
     base = fetch_tag(m, m["base_tag"])
     new = fetch_tag(m, tag)
     head = sh("git", "rev-parse", "HEAD")
-    r = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", f"--merge-base={base}", head, new],
-                       capture_output=True, text=True)
+    r = subprocess.run(
+        [
+            "git",
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            f"--merge-base={base}",
+            head,
+            new,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     lines = r.stdout.splitlines()
     tree = lines[0] if lines else ""
     conflicted = lines[1:] if r.returncode == 1 else []
     if r.returncode not in (0, 1) or not tree:
         sys.exit(f"merge-tree failed: {r.stdout}\n{r.stderr}")
     if os.environ.get("FORK_SYNC_DRY") == "1":
-        print(json.dumps({"tree": tree, "conflicted": conflicted, "clean": not conflicted}))
+        print(
+            json.dumps(
+                {"tree": tree, "conflicted": conflicted, "clean": not conflicted}
+            )
+        )
         return 2 if conflicted else 0
     msg = f"chore(upstream): sync to {m['upstream']} {tag}"
     commit = sh("git", "commit-tree", tree, "-p", head, "-p", new, "-m", msg)
@@ -109,42 +151,104 @@ def sync(m: dict) -> int:
     Path(MANIFEST).write_text(json.dumps(m2, indent=2) + "\n")
     cl = Path("CHANGELOG.md")
     if cl.exists() and "## Unreleased" in cl.read_text():
-        t = cl.read_text().replace("## Unreleased", f"## Unreleased\n\n### Changed\n- Synced with upstream {tag}.", 1)
+        t = cl.read_text().replace(
+            "## Unreleased",
+            f"## Unreleased\n\n### Changed\n- Synced with upstream {tag}.",
+            1,
+        )
         cl.write_text(t)
     sh("git", "add", "-A")
-    sh("git", "-c", "user.name=emkraan-fork-sync", "-c", "user.email=fork-sync@emkraan.com",
-       "commit", "-q", "-m", f"chore(upstream): record base {tag}" if not conflicted else f"wip(upstream): conflict markers for {tag}")
-    sh("git", "push", "-q", "--force-with-lease", "origin", f"HEAD:refs/heads/{branch}", check=False)
+    sh(
+        "git",
+        "-c",
+        "user.name=emkraan-fork-sync",
+        "-c",
+        "user.email=fork-sync@emkraan.com",
+        "commit",
+        "-q",
+        "-m",
+        f"chore(upstream): record base {tag}"
+        if not conflicted
+        else f"wip(upstream): conflict markers for {tag}",
+    )
+    sh(
+        "git",
+        "push",
+        "-q",
+        "--force-with-lease",
+        "origin",
+        f"HEAD:refs/heads/{branch}",
+        check=False,
+    )
     notes = f"https://github.com/{m['upstream']}/releases/tag/{tag}"
-    repo = os.environ.get("GITHUB_REPOSITORY", "")
     if conflicted:
-        body = (f"Upstream {m['upstream']} released {tag}; merging it into this fork conflicts in:\n\n"
-                + "\n".join(f"- `{c}`" for c in conflicted)
-                + f"\n\nBranch `{branch}` holds the merge with conflict markers committed. Resolve the markers keeping the fork's "
-                "additions listed in NOTICE, keep upstream's changes, make the repo's CI pass, and open a PR from the branch "
-                f"with `No issue:` or `Refs #<this issue>`. Upstream release notes: {notes}\n\n"
-                "Reproduce: `python3 fork-sync.py sync` from the Emkraan/.github scripts directory.")
+        body = (
+            f"Upstream {m['upstream']} released {tag}; merging it into this fork conflicts in:\n\n"
+            + "\n".join(f"- `{c}`" for c in conflicted)
+            + f"\n\nBranch `{branch}` holds the merge with conflict markers committed. Resolve the markers keeping the fork's "
+            "additions listed in NOTICE, keep upstream's changes, make the repo's CI pass, and open a PR from the branch "
+            f"with `No issue:` or `Refs #<this issue>`. Upstream release notes: {notes}\n\n"
+            "Reproduce: `python3 fork-sync.py sync` from the Emkraan/.github scripts directory."
+        )
         title = f"Upstream sync to {tag} has conflicts"
-        existing = sh("gh", "issue", "list", "--state", "open", "--search", f"\"{title}\" in:title", "--json", "number", "--jq", "length")
+        existing = sh(
+            "gh",
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--search",
+            f'"{title}" in:title',
+            "--json",
+            "number",
+            "--jq",
+            "length",
+        )
         if existing in ("", "0"):
             with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
                 f.write(body)
-            sh("gh", "issue", "create", "--title", title, "--body-file", f.name, "--label", m["eir_label"])
+            sh(
+                "gh",
+                "issue",
+                "create",
+                "--title",
+                title,
+                "--body-file",
+                f.name,
+                "--label",
+                m["eir_label"],
+            )
         print(f"conflicts in {len(conflicted)} file(s): reported")
         return 2
-    body = (f"Merges upstream {m['upstream']} {tag} into the fork, with {m['base_tag']} as the merge base. "
-            f"Clean merge, no conflicts. Release notes: {notes}\n\n"
-            "After merge the fork-release job tags the next `-emkraan.N` release.\n\nNo issue: automated upstream sync.")
+    body = (
+        f"Merges upstream {m['upstream']} {tag} into the fork, with {m['base_tag']} as the merge base. "
+        f"Clean merge, no conflicts. Release notes: {notes}\n\n"
+        "After merge the fork-release job tags the next `-emkraan.N` release.\n\nNo issue: automated upstream sync."
+    )
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write(body)
-    sh("gh", "pr", "create", "--base", "main", "--head", branch, "--title", msg, "--body-file", f.name)
+    sh(
+        "gh",
+        "pr",
+        "create",
+        "--base",
+        "main",
+        "--head",
+        branch,
+        "--title",
+        msg,
+        "--body-file",
+        f.name,
+    )
     return 0
 
 
 def release(m: dict) -> int:
     base = m["base_tag"]
     prefix = m["version_scheme"].split("{n}")[0].replace("{upstream}", base)
-    tags = sh("git", "ls-remote", "--tags", "origin", f"refs/tags/{prefix}*").splitlines()
+    tags = sh(
+        "git", "ls-remote", "--tags", "origin", f"refs/tags/{prefix}*"
+    ).splitlines()
     n = 1 + len([t for t in tags if t.strip()])
     new = m["version_scheme"].replace("{upstream}", base).replace("{n}", str(n))
     print(new)
