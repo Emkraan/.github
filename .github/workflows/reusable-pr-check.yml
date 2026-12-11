@@ -1,0 +1,139 @@
+name: reusable-pr-check
+
+# The ONE implementation of the base PR gate for the small private repos (docs-mirror,
+# emkraan-agent-tooling, emkraan-archive, emkraan-infra, operator-actions, rywood). Each repo's
+# pr-check.yml is a thin caller: it calls this workflow, adds any repo-specific jobs (tofu, Alloy,
+# Windmill metadata) and ends with a local job named `ci` that needs them all, because the required
+# status check is the bare context `ci` and a called workflow reports as "<caller job> / <job>".
+# Standard: apollo docs/standards/github-repo-standard.md Section 7 (the `ci` job, the no-dash check)
+# and 15b (the PR body declares its issue outcome). Callers use `@main`, like reusable-automerge.
+#
+# Checks, in the order the repo copies ran them:
+#   1. PR declares its issue outcome (pull_request only): the core's `core-ci.py pr-issue`, fetched at
+#      the pinned core release so there is one implementation fleet-wide.
+#   2. Gitleaks over the PR diff (pull_request only), with the fleet allowlist below.
+#   3. Ruff lint and format check (input `ruff`, default on), pinned to the python tooling standard.
+#   4. No em or en dashes in any Markdown file.
+# Inputs reach `run:` bodies only through env, never by interpolation.
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'JSON runs-on value. Private repos run on the forge pool.'
+        type: string
+        default: '["self-hosted","forge"]'
+      ruff:
+        description: "Run the ruff lint and format check."
+        type: boolean
+        default: true
+      ruff-version:
+        description: "Exact ruff version (python tooling standard)."
+        type: string
+        default: "0.17.7"
+      core-sha:
+        description: "build-standards-core commit that carries core-ci.py (pr-issue)."
+        type: string
+        default: "6de4fbd45657c67490004c26908745bac774d56f" # build-standards-core v2.58.0
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    steps:
+      # Full history (gitleaks scans base..head) but blobs on demand: blob:none skips downloading every
+      # historic file version, which made this checkout stall for minutes on large repos.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: PR declares its issue outcome
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_SHA: ${{ inputs.core-sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_ISSUE_EXEMPT_AUTHORS: emkraan-deploy-bot,emkraan-deploy-bot[bot]
+          PR_ISSUE_APP_AUTHORS: emkraan-claudius[bot],emkraan-claudius
+          PR_ISSUE_EXEMPT_REPOS: homeassistant-
+        run: |
+          set -euo pipefail
+          curl -fsSL --connect-timeout 20 --max-time 60 --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "$RUNNER_TEMP/core-ci.py" \
+            "https://raw.githubusercontent.com/Emkraan/build-standards-core/${CORE_SHA}/templates/overlay/scripts/core-ci.py"
+          python3 "$RUNNER_TEMP/core-ci.py" pr-issue
+
+      - name: Gitleaks secret scan (PR diff)
+        if: github.event_name == 'pull_request'
+        env:
+          GL_VER: "8.30.1"
+          GL_BASE: ${{ github.event.pull_request.base.sha }}
+          GL_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          GL_BIN="$(command -v gitleaks || true)"
+          if [ -z "$GL_BIN" ]; then
+            GL_BIN="/tmp/gitleaks-cache/${GL_VER}/gitleaks"
+            if [ ! -x "$GL_BIN" ]; then
+              mkdir -p "/tmp/gitleaks-cache/${GL_VER}"
+              curl -fsSL --connect-timeout 20 --max-time 180 --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GL_VER}/gitleaks_${GL_VER}_linux_x64.tar.gz"
+              tar -xzf /tmp/gl.tgz -C "/tmp/gitleaks-cache/${GL_VER}" gitleaks
+            fi
+          fi
+          cat > /tmp/gitleaks.toml <<'TOML'
+          [extend]
+          useDefault = true
+
+          [[allowlists]]
+          description = "example and test files are not real secrets"
+          paths = ['''.*\.env\.example$''', '''.*\.example$''', '''.*\.test\.(ts|js|tsx|jsx|py|ps1)$''', '''.*/__tests__/.*''', '''.*/tests?/.*''']
+
+          [[allowlists]]
+          description = "OAuth client_id is a public identifier, not a secret"
+          regexTarget = "line"
+          regexes = ['''(?i)client[_-]?id''']
+          TOML
+          git fetch --no-tags origin "$GL_BASE" "$GL_HEAD" >/dev/null 2>&1 || true
+          "$GL_BIN" git . --config /tmp/gitleaks.toml --redact --no-banner --exit-code 1 --log-opts="$GL_BASE..$GL_HEAD"
+          echo "gitleaks: no new secrets in PR diff"
+
+      - name: Ruff (lint + format check)
+        if: ${{ inputs.ruff }}
+        env:
+          RUFF_VERSION: ${{ inputs.ruff-version }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/ruff-venv"
+          "$RUNNER_TEMP/ruff-venv"/bin/pip install --quiet "ruff==${RUFF_VERSION}"
+          "$RUNNER_TEMP/ruff-venv"/bin/ruff --version
+          "$RUNNER_TEMP/ruff-venv"/bin/ruff check .
+          "$RUNNER_TEMP/ruff-venv"/bin/ruff format --check .
+
+      - name: No em dashes
+        run: |
+          python3 - << 'PYEOF'
+          import sys, pathlib
+          DASHES = '–—―'
+          SKIP = {'.git', '.github', 'node_modules', '__pycache__', 'dist', 'build', '.venv', 'vendor', 'target'}
+          found = False
+          for path in sorted(pathlib.Path('.').rglob('*.md')):
+              if any(p in SKIP for p in path.parts):
+                  continue
+              try:
+                  lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+              except Exception as e:
+                  print(f'::warning::Could not read {path}: {e}')
+                  continue
+              for lineno, line in enumerate(lines, 1):
+                  if any(ch in line for ch in DASHES):
+                      print(f'::error file={path},line={lineno}::Em/en dash found. Use a hyphen, comma, or colon.')
+                      found = True
+          if found:
+              sys.exit(1)
+          PYEOF
