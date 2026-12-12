@@ -71,7 +71,6 @@ jobs:
           filter: blob:none
 
       - name: Fetch the core checks
-        if: github.event_name == 'pull_request'
         env:
           CORE_SHA: ${{ inputs.core-sha }}
         run: |
