@@ -6,7 +6,7 @@ name: reusable-pr-check
 # Windmill metadata) and ends with a local job named `ci` that needs them all, because the required
 # status check is the bare context `ci` and a called workflow reports as "<caller job> / <job>".
 # Standard: apollo docs/standards/github-repo-standard.md Section 7 (the `ci` job, the no-dash check)
-# and 15b (the PR body declares its issue outcome). Callers use `@main`, like reusable-automerge.
+# and 15b (the PR body declares its issue outcome). Callers pin this file by commit sha with a version comment (a release tag), like every other action.
 #
 # Checks, in the order the repo copies ran them:
 #   1. PR declares its issue outcome (pull_request only): the core's `core-ci.py pr-issue`, fetched at
@@ -15,6 +15,9 @@ name: reusable-pr-check
 #   2. Gitleaks over the PR diff (pull_request only), with the fleet allowlist below.
 #   3. Ruff lint and format check (input `ruff`, default on), pinned to the python tooling standard.
 #   4. No em or en dashes in any Markdown file.
+#   5. The core's workflow-lint over the caller's .github/workflows (input workflow-lint, default on):
+#      every action pinned by commit sha with a version comment, a top-level permissions block, no
+#      unpinned container image, no non-frozen install.
 # Inputs reach `run:` bodies only through env, never by interpolation.
 on:
   workflow_call:
@@ -43,10 +46,14 @@ on:
         description: "Run the Conventional Commit PR title, commitlint, attribution and identity checks (pull_request only)."
         type: boolean
         default: true
+      workflow-lint:
+        description: "Run the core's workflow-lint over the caller's .github/workflows."
+        type: boolean
+        default: true
       core-sha:
-        description: "build-standards-core commit that carries core-ci.py (pr-issue)."
+        description: "build-standards-core commit that carries core-ci.py (pr-issue, workflow-lint)."
         type: string
-        default: "6de4fbd45657c67490004c26908745bac774d56f" # build-standards-core v2.58.0
+        default: "fca99854359c51d618ed207c1516062af2ed99ba" # build-standards-core v2.91.0
 permissions:
   contents: read
   pull-requests: read
@@ -85,6 +92,12 @@ jobs:
           PR_ISSUE_APP_AUTHORS: emkraan-claudius[bot],emkraan-claudius
           PR_ISSUE_EXEMPT_REPOS: homeassistant-
         run: python3 "$RUNNER_TEMP/core-ci.py" pr-issue
+
+      # Every caller's workflows are held to the core's workflow rules (GRS Section 7): the same lint the
+      # core runs on itself, so a new unpinned action or a missing permissions block fails the PR.
+      - name: Workflow lint
+        if: inputs.workflow-lint
+        run: python3 "$RUNNER_TEMP/core-ci.py" workflow-lint
 
       # Apollo github-repo-standard: Conventional Commits (PR title and every commit subject), no tool
       # attribution in commits, title or body, and the author and committer emails of the PR's commits.
