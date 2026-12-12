@@ -11,6 +11,7 @@ on:
     types: [opened, edited, synchronize, reopened]
   merge_group:
 
+  workflow_dispatch:
 permissions:
   contents: read
   pull-requests: read
