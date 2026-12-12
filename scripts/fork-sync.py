@@ -28,12 +28,8 @@ from pathlib import Path
 MANIFEST = ".fork.json"
 
 
-def sh(
-    *cmd: str, check: bool = True, cwd: str | None = None, inp: str | None = None
-) -> str:
-    r = subprocess.run(
-        cmd, capture_output=True, text=True, cwd=cwd, input=inp, check=False
-    )
+def sh(*cmd: str, check: bool = True, cwd: str | None = None, inp: str | None = None) -> str:
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, input=inp, check=False)
     if check and r.returncode != 0:
         sys.exit(f"command failed: {' '.join(cmd)}\n{r.stdout}\n{r.stderr}")
     return r.stdout.strip() if r.returncode == 0 else (r.stdout + r.stderr).strip()
@@ -136,11 +132,7 @@ def sync(m: dict) -> int:
     if r.returncode not in (0, 1) or not tree:
         sys.exit(f"merge-tree failed: {r.stdout}\n{r.stderr}")
     if os.environ.get("FORK_SYNC_DRY") == "1":
-        print(
-            json.dumps(
-                {"tree": tree, "conflicted": conflicted, "clean": not conflicted}
-            )
-        )
+        print(json.dumps({"tree": tree, "conflicted": conflicted, "clean": not conflicted}))
         return 2 if conflicted else 0
     msg = f"chore(upstream): sync to {m['upstream']} {tag}"
     commit = sh("git", "commit-tree", tree, "-p", head, "-p", new, "-m", msg)
@@ -246,9 +238,7 @@ def sync(m: dict) -> int:
 def release(m: dict) -> int:
     base = m["base_tag"]
     prefix = m["version_scheme"].split("{n}")[0].replace("{upstream}", base)
-    tags = sh(
-        "git", "ls-remote", "--tags", "origin", f"refs/tags/{prefix}*"
-    ).splitlines()
+    tags = sh("git", "ls-remote", "--tags", "origin", f"refs/tags/{prefix}*").splitlines()
     n = 1 + len([t for t in tags if t.strip()])
     new = m["version_scheme"].replace("{upstream}", base).replace("{n}", str(n))
     print(new)
