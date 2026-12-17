@@ -25,7 +25,7 @@ name: reusable-automerge
 # read checks: "Resource not accessible by integration"). An unreadable rollup fails
 # closed: the PR is left for the next event or sweep, with a warning.
 #
-# IDENTITY: every repo merges as the emkraan-deploy-bot App (required inputs, standardized
+# IDENTITY: every repo merges as the emkraan-merge-bot App (required inputs, standardized
 # 2026-09-23), so the merge push triggers downstream push workflows (a GITHUB_TOKEN push
 # never does, which silently skipped deploys) and GitHub honours `Closes #N`. GITHUB_TOKEN
 # is used only (a) to read the check rollup (the App has no checks permission) and (b) as
@@ -82,12 +82,12 @@ on:
         type: string
         default: '"ubuntu-latest"'
       app-client-id:
-        description: Deploy-bot GitHub App client/app id (org variable DEPLOY_APP_ID). Required so every repo merges as the same identity.
+        description: Merge-bot GitHub App client/app id (org variable MERGE_APP_ID). Required so every repo merges as the same identity.
         type: string
         required: true
     secrets:
       app-private-key:
-        description: Deploy-bot GitHub App private key (org secret DEPLOY_APP_PRIVATE_KEY).
+        description: Merge-bot GitHub App private key (org secret MERGE_APP_PRIVATE_KEY).
         required: true
 
 permissions:
@@ -102,12 +102,16 @@ jobs:
     steps:
       # Hard requirement: a merge by any other identity skips every push-triggered deploy
       # (emkraan-apps#1798). If minting fails the job fails; nothing merges as GITHUB_TOKEN.
-      - name: Mint deploy-bot app token (required)
+      - name: Mint merge-bot app token (required)
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-actions: read
 
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
@@ -121,7 +125,7 @@ jobs:
             const appSlug = process.env.APP_SLUG || '';
             const appLogin = `${appSlug}[bot]`;
             const sleep = ms => new Promise(r => setTimeout(r, ms));
-            if (!appSlug) { core.setFailed('deploy-bot app token minted without an app slug; refusing to merge as any other identity'); return; }
+            if (!appSlug) { core.setFailed('merge-bot app token minted without an app slug; refusing to merge as any other identity'); return; }
             core.info(`acting as ${appLogin}; workflow="${context.workflow}" run=${context.runId}`);
             let guardFailed = false;
 
@@ -447,8 +451,8 @@ jobs:
                 // masked it: the queue's branch push is by github-merge-queue[bot].) So there is
                 // no GITHUB_TOKEN fallback here: an App-less or App-refused enqueue is skipped
                 // loudly and retried by the next event or sweep.
-                try { await github.graphql(ENQUEUE, {id: pr.id}); core.info(`#${n}: enqueued (as deploy-bot app)`); }
-                catch (e) { core.warning(`#${n}: enqueue refused for the deploy-bot app (${e.message}); NOT retrying as GITHUB_TOKEN (it would wedge). The next event or the sweep will retry.`); }
+                try { await github.graphql(ENQUEUE, {id: pr.id}); core.info(`#${n}: enqueued (as merge-bot app)`); }
+                catch (e) { core.warning(`#${n}: enqueue refused for the merge-bot app (${e.message}); NOT retrying as GITHUB_TOKEN (it would wedge). The next event or the sweep will retry.`); }
                 continue;
               }
 
