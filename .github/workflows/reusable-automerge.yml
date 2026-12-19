@@ -104,7 +104,7 @@ jobs:
       # (emkraan-apps#1798). If minting fails the job fails; nothing merges as GITHUB_TOKEN.
       - name: Mint merge-bot app token (required)
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.app-private-key }}
