@@ -33,7 +33,7 @@ on:
       ruff-version:
         description: "Exact ruff version (python tooling standard)."
         type: string
-        default: "0.17.7"
+        default: "0.17.8"
       ruff-exclude:
         description: "Space separated paths ruff skips (vendored or upstream code only). Empty: none."
         type: string
