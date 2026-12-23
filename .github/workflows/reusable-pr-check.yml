@@ -53,7 +53,7 @@ on:
       core-sha:
         description: "build-standards-core commit that carries core-ci.py (pr-issue, workflow-lint)."
         type: string
-        default: "fca99854359c51d618ed207c1516062af2ed99ba" # build-standards-core v2.91.0
+        default: "b7e584f3eef6be289450c13fe3be7e1432ec0333" # build-standards-core #544
 permissions:
   contents: read
   pull-requests: read
@@ -104,6 +104,7 @@ jobs:
       - name: Conventional Commit PR title
         if: github.event_name == 'pull_request' && inputs.commit-checks
         env:
+          GH_TOKEN: ${{ github.token }}
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: python3 "$RUNNER_TEMP/core-ci.py" pr-title
 
@@ -117,6 +118,7 @@ jobs:
       - name: No tool attribution
         if: github.event_name == 'pull_request' && inputs.commit-checks && github.actor != 'dependabot[bot]'
         env:
+          GH_TOKEN: ${{ github.token }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           BASE: ${{ github.event.pull_request.base.sha }}
