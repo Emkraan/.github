@@ -1,7 +1,7 @@
 name: reusable-pr-check
 
 # The ONE implementation of the base PR gate for the small private repos (docs-mirror,
-# emkraan-agent-tooling, emkraan-archive, emkraan-infra, operator-actions, rywood). Each repo's
+# emkraan-archive, emkraan-infra, operator-actions, rywood). Each repo's
 # pr-check.yml is a thin caller: it calls this workflow, adds any repo-specific jobs (tofu, Alloy,
 # Windmill metadata) and ends with a local job named `ci` that needs them all, because the required
 # status check is the bare context `ci` and a called workflow reports as "<caller job> / <job>".
