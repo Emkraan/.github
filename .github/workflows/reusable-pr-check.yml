@@ -53,7 +53,7 @@ on:
       core-sha:
         description: "build-standards-core commit that carries core-ci.py (pr-issue, workflow-lint)."
         type: string
-        default: "b7e584f3eef6be289450c13fe3be7e1432ec0333" # build-standards-core #544
+        default: "dfba31dcbb0d1e2d64adb5df412c305ed236221e" # build-standards-core #595
 permissions:
   contents: read
   pull-requests: read
