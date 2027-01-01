@@ -186,9 +186,11 @@ class RunCommand(unittest.TestCase):
 class FakeGitHub(BaseHTTPRequestHandler):
     answers = {}
     asked = []
+    tokens = []
 
     def _send(self, method):
         type(self).asked.append((method, self.path))
+        type(self).tokens.append(self.headers.get("Authorization") or "")
         got = self.answers.get(self.path if method == "GET" else f"{method} {self.path}")
         code, body = (404, {}) if got is None else got if isinstance(got, tuple) else (200, got)
         body = json.dumps(body).encode()
@@ -206,6 +208,9 @@ class FakeGitHub(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self._send("PUT")
+
+    def do_POST(self):
+        self._send("POST")
 
     def log_message(self, *_a):
         pass
@@ -225,7 +230,7 @@ class Probes(unittest.TestCase):
     HEAD = "/repos/o/r/pulls?head=o%3Apin&state=all&per_page=1"
 
     def setUp(self):
-        FakeGitHub.answers, FakeGitHub.asked = {}, []
+        FakeGitHub.answers, FakeGitHub.asked, FakeGitHub.tokens = {}, [], []
         self.web = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
         threading.Thread(target=self.web.serve_forever, daemon=True).start()
         self.addCleanup(self.web.server_close)
@@ -276,6 +281,46 @@ class Probes(unittest.TestCase):
         self.assertNotEqual(self.look(p).mark, first.mark)
         self.pull(state="closed", merged=True)
         self.assertEqual(self.look(p).state, "done")
+
+    def test_then_waits_for_a_job_on_the_merge_commit(self):
+        p = pw.probe("pr repo=o/r head=pin then=deploy")
+        self.pull(state="closed", merged=True)
+        after = "/repos/o/r/commits/m1/check-runs?per_page=100&page=1"
+        for jobs, state in (
+            ([], "waiting"),
+            ([check(1, "deploy", "queued")], "queued"),
+            ([check(1, "deploy", "in_progress"), check(2, "x", conclusion="failure")], "waiting"),
+            ([check(1, "deploy", conclusion="failure")], "failed"),
+            ([check(1, "deploy")], "done"),
+        ):
+            FakeGitHub.answers[after] = {"total_count": len(jobs), "check_runs": jobs}
+            self.assertEqual(self.look(p).state, state)
+
+    def test_an_app_gets_a_new_token_before_the_old_one_ends(self):
+        with tempfile.TemporaryDirectory() as d:
+            key = f"{d}/key"
+            made = ["openssl", "genrsa", "-out", key, "2048"]
+            subprocess.run(made, check=True, capture_output=True)
+            env = {"BOT_ID": "Iv1", "BOT_KEY": pathlib.Path(key).read_text()}
+            with mock.patch.dict(os.environ, env):
+                p = pw.probe("pr repo=o/r head=pin app=BOT")
+                self.pull()
+                FakeGitHub.answers["/repos/o/r/installation"] = {"id": 3}
+                made = "POST /app/installations/3/access_tokens"
+                FakeGitHub.answers[made] = {"token": "first"}
+                self.look(p)
+                self.look(p)
+                self.assertEqual(FakeGitHub.tokens[-1], "Bearer first")
+                FakeGitHub.answers[made] = {"token": "second"}
+                later = time.time() + 46 * 60
+                with mock.patch.object(pw.time, "time", lambda: later):
+                    self.look(p)
+                self.assertEqual(FakeGitHub.tokens[-1], "Bearer second")
+                self.assertEqual(sum(m == "POST" for m, _ in FakeGitHub.asked), 2)
+            head, claims, signature = FakeGitHub.tokens[0].removeprefix("Bearer ").split(".")
+            pad = "=" * (-len(claims) % 4)
+            self.assertEqual(json.loads(base64.urlsafe_b64decode(claims + pad))["iss"], "Iv1")
+            self.assertTrue(head and signature)
 
     def test_a_new_commit_is_progress(self):
         p = pw.probe("pr repo=o/r head=pin")
@@ -392,6 +437,20 @@ class Probes(unittest.TestCase):
         self.assertEqual(self.look(nested).state, "waiting")
         self.assertEqual(self.look(pw.probe("http url=http://127.0.0.1:9/")).mark, "down")
 
+    def test_http_values_that_fail_or_wait_in_line(self):
+        p = pw.probe(
+            f"http url={self.url}/d field=state equals=READY fail=ERROR,CANCELED queued=QUEUED"
+        )
+        for value, state in (
+            ("QUEUED", "queued"),
+            ("BUILDING", "waiting"),
+            ("ERROR", "failed"),
+            ("CANCELED", "failed"),
+            ("READY", "done"),
+        ):
+            FakeGitHub.answers["/d"] = {"state": value}
+            self.assertEqual(self.look(p).state, state)
+
     def test_a_command_says_its_state_with_its_exit_code(self):
         for code, state in ((0, "done"), (1, "waiting"), (3, "failed"), (4, "queued")):
             got = self.look(pw.probe(f"cmd sh -c 'echo one; echo two; exit {code}'"))
@@ -404,7 +463,8 @@ class Probes(unittest.TestCase):
 
     def test_wrong_use_is_refused(self):
         for spec in ("pr repo=o/r", "run repo=o/r workflow=a", "nope a=b", "http url=u x=1",
-                     "http url=u header=X:NOT_SET", "pr o/r", "cmd"):  # fmt: skip
+                     "http url=u header=X:NOT_SET", "pr o/r", "cmd",
+                     "pr repo=o/r head=a app=NOT_SET"):  # fmt: skip
             with (
                 self.subTest(spec),
                 contextlib.redirect_stderr(io.StringIO()),

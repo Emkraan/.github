@@ -20,15 +20,19 @@ finish. A probe is a kind and its settings:
 
   "pr repo=OWNER/NAME head=BRANCH"     merged. number=N instead of head=; update=1 brings a branch
                                        that is behind main up to date; main=PATH:TEXT also counts
-                                       when TEXT reached that file on main another way
+                                       when TEXT reached that file on main another way;
+                                       then=JOB goes on until this job passed on the merge commit
   "run repo=OWNER/NAME id=N"           an Actions run succeeded. Or workflow=FILE with sha=SHA, or
                                        with head=BRANCH: the run for the merge of that pull request
   "http url=URL field=a.b equals=V"    a JSON field has this value. header=NAME:ENV_VARIABLE;
-                                       and=c:V2 asks for a second field
+                                       and=c:V2 asks for a second field; fail=X,Y and queued=Z name
+                                       values of the first field that end the wait or wait in line
   "cmd COMMAND..."                     exit 0 is done, 3 failed for good, 4 waits for its turn,
                                        anything else not yet. What it prints is its state
 
 GH_TOKEN (or token=ENV_VARIABLE in the probe) reads GitHub: pull requests, checks, actions, contents.
+An app token lives one hour, so a wait that can be longer names the app: app=X takes its id from the
+variable X_ID and its private key from X_KEY, and makes a new token in time.
 Exit codes: 0 done, 1 failed, 2 wrong use, 124 stuck, 125 over the limit. `run` gives the exit code
 of the command.
 """
@@ -44,6 +48,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -100,12 +105,40 @@ class Clock:
 class GitHub:
     """Reads the REST API. An answer that did not change costs nothing of the hourly budget."""
 
-    def __init__(self, token_env: str):
+    def __init__(self, token_env: str = "GH_TOKEN", app: str = "", repo: str = ""):
         self.token = os.environ.get(token_env) or os.environ.get("GITHUB_TOKEN") or ""
         self.base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-        self.cache = {}
+        self.cache, self.app, self.repo, self.token_until = {}, app, repo, 0.0
+        if app and not (os.environ.get(f"{app}_ID") and os.environ.get(f"{app}_KEY")):
+            raise ValueError(f"{app}_ID or {app}_KEY is empty")
+
+    def renew(self):
+        """A new token of the app, for this one repository."""
+
+        def part(data) -> bytes:
+            raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+            return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+        now = int(time.time())
+        claims = {"iat": now - 60, "exp": now + 540, "iss": os.environ[f"{self.app}_ID"]}
+        head = part({"alg": "RS256", "typ": "JWT"}) + b"." + part(claims)
+        with tempfile.NamedTemporaryFile("w") as key:  # readable by this user only
+            key.write(os.environ[f"{self.app}_KEY"].strip() + "\n")
+            key.flush()
+            signed = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", key.name], input=head, capture_output=True
+            )
+        if signed.returncode:
+            raise ValueError("openssl could not sign with the key of the app")
+        self.token, self.token_until = f"{head.decode()}.{part(signed.stdout).decode()}", now + 60
+        place = self.call(f"/repos/{self.repo}/installation")["id"]
+        only = {"repositories": [self.repo.split("/")[1]]}
+        self.token = self.call(f"/app/installations/{place}/access_tokens", "POST", only)["token"]
+        self.token_until = now + 45 * 60
 
     def call(self, path: str, method: str = "GET", body=None):
+        if self.app and time.time() >= self.token_until:
+            self.renew()
         req = urllib.request.Request(f"{self.base}{path}", method=method)
         req.add_header("Accept", "application/vnd.github+json")
         req.add_header("X-GitHub-Api-Version", "2022-11-28")
@@ -158,12 +191,14 @@ class PullRequest:
     """The pull request is merged. A red check counts once nothing else of the pull request runs
     and it stayed red for `red` seconds: something may run a lost job again."""
 
-    def __init__(self, gh, repo, head="", number="", update="", main="", red="6m", required="ci"):
+    def __init__(
+        self, gh, repo, head="", number="", update="", main="", red="6m", required="ci", then=""
+    ):
         if not (head or number):
             raise ValueError("pr needs head= or number=")
         self.gh, self.repo, self.head, self.number = gh, repo, head, number
-        self.update, self.main, self.required = update, main, required
-        self.red_s, self.red_since, self.updated, self.merge_sha = seconds(red), None, "", ""
+        self.update, self.main, self.required, self.then = update, main, required, then
+        self.red_s, self.red_since, self.updated = seconds(red), None, ""
 
     def reached_main(self) -> bool:
         if not self.main:
@@ -193,6 +228,40 @@ class PullRequest:
             self.red_since = now
         return now - self.red_since >= self.red_s
 
+    def checks(self, sha) -> list:
+        rows, page = [], 1
+        while True:
+            got = self.gh.call(
+                f"/repos/{self.repo}/commits/{sha}/check-runs?per_page=100&page={page}"
+            )
+            rows += got["check_runs"]
+            if len(rows) >= got["total_count"] or not got["check_runs"]:
+                break
+            page += 1
+        for c in rows:  # a check run of Actions is a job, which says what step it is at
+            if (
+                c["status"] == "in_progress"
+                and (c.get("app") or {}).get("slug") == "github-actions"
+            ):
+                with contextlib.suppress(urllib.error.HTTPError):  # a token without actions: read
+                    job = self.gh.call(f"/repos/{self.repo}/actions/jobs/{c['id']}")
+                    c["steps"] = job.get("steps")
+        return rows
+
+    def after(self, name, sha) -> Look:
+        """It is merged. With then=JOB the wait goes on until that job passed on the merge commit."""
+        if not self.then:
+            return Look("done", "merged", f"{name} is merged")
+        jobs = [c for c in self.checks(sha) if c["name"] == self.then]
+        if not jobs:
+            return Look("waiting", "merged", f"{name} is merged, {self.then} has not started")
+        mark, queued, running, bad = jobs_state([max(jobs, key=lambda c: c["id"])])
+        if bad:
+            return Look("failed", mark, f"{name} is merged, but {self.then} failed")
+        state = "queued" if queued else "waiting" if running else "done"
+        word = {"queued": "waits for a runner", "waiting": "runs", "done": "passed"}[state]
+        return Look(state, mark, f"{name} is merged, {self.then} {word}")
+
     def look(self, now: float) -> Look:
         pr = self.find()
         if pr is None:
@@ -201,8 +270,7 @@ class PullRequest:
             return Look("waiting", "none", "the pull request is not open yet")
         name = f"{self.repo}#{self.number}"
         if pr.get("merged") or pr.get("merged_at"):
-            self.merge_sha = pr.get("merge_commit_sha") or ""
-            return Look("done", "merged", f"{name} is merged")
+            return self.after(name, pr["merge_commit_sha"])
         if pr["state"] == "closed":
             if self.reached_main():
                 return Look("done", "main", f"{name} is closed, but main has it")
@@ -220,24 +288,7 @@ class PullRequest:
             if self.reached_main():
                 return Look("done", "main", f"{name} conflicts, but main has it")
             return Look("failed", "dirty", f"{name} conflicts with main")
-        checks, page = [], 1
-        while True:
-            got = self.gh.call(
-                f"/repos/{self.repo}/commits/{sha}/check-runs?per_page=100&page={page}"
-            )
-            checks += got["check_runs"]
-            if len(checks) >= got["total_count"] or not got["check_runs"]:
-                break
-            page += 1
-        for c in checks:  # a check run of Actions is a job, which says what step it is at
-            if (
-                c["status"] == "in_progress"
-                and (c.get("app") or {}).get("slug") == "github-actions"
-            ):
-                with contextlib.suppress(urllib.error.HTTPError):  # a token without actions: read
-                    job = self.gh.call(f"/repos/{self.repo}/actions/jobs/{c['id']}")
-                    c["steps"] = job.get("steps")
-        mark, queued, running, bad = jobs_state(checks)
+        mark, queued, running, bad = jobs_state(self.checks(sha))
         gate = self.required in bad
         final = gate or (bad and not queued and not running and state not in ("clean", "unstable"))
         if state != "dirty" and self.red(bad if final else [], now):
@@ -300,8 +351,9 @@ class Http:
     """A JSON answer has the wanted value. Every other answer, and none at all, is a state too: an
     app that goes from its old version to no answer to the new one is moving."""
 
-    def __init__(self, url, field="", equals="", header="", **more):
+    def __init__(self, url, field="", equals="", header="", fail="", queued="", **more):
         self.url, self.wants = url, []
+        self.fail, self.queued = set(fail.split(",")) - {""}, set(queued.split(",")) - {""}
         if field:
             self.wants.append((field, equals))
         if more.get("and"):
@@ -337,7 +389,10 @@ class Http:
             seen.append(value if isinstance(value, str) else json.dumps(value))
         note = ", ".join(f"{f} is {v}" for (f, _), v in zip(self.wants, seen, strict=True))
         good = all(v == want for (_, want), v in zip(self.wants, seen, strict=True))
-        return Look("done" if good else "waiting", note, note)
+        state = (
+            "failed" if seen[0] in self.fail else "queued" if seen[0] in self.queued else "waiting"
+        )
+        return Look("done" if good else state, note, note)
 
 
 class Command:
@@ -368,7 +423,8 @@ def probe(spec: str):
     opts = dict(r.split("=", 1) for r in rest)
     if kind == "http":
         return Http(**opts)
-    return kinds[kind](GitHub(opts.pop("token", "GH_TOKEN")), **opts)
+    app, repo = opts.pop("app", ""), opts.get("repo", "")
+    return kinds[kind](GitHub(opts.pop("token", "GH_TOKEN"), app, repo), **opts)
 
 
 # ---- until ----------------------------------------------------------------------------------

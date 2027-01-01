@@ -63,12 +63,14 @@ progress and stops early when it failed or is stuck, so a workflow needs no loop
 - uses: Emkraan/.github/actions/progress-wait@<sha> # vX.Y.Z
 - name: Wait until the pin is on main
   env:
-    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+    DEPLOY_APP_ID: ${{ vars.DEPLOY_APP_ID }}
+    DEPLOY_APP_KEY: ${{ secrets.DEPLOY_APP_PRIVATE_KEY }}
   run: >
-    progress-wait until "pr repo=$GITHUB_REPOSITORY head=$BRANCH update=1 main=$STACK:$NEW_TAG"
-    --what "the pin pull request" --stall 45m
+    progress-wait until --what "the pin pull request" --stall 45m
+    "pr repo=$GITHUB_REPOSITORY head=$BRANCH app=DEPLOY_APP update=1 main=$STACK:$NEW_TAG"
 - name: Tests
-  run: progress-wait run --stall 15m -- python3 -m unittest discover -s tests
+  shell: progress-wait run --stall 15m -- bash -eo pipefail {0}
+  run: python3 -m unittest discover -s tests
 ```
 
 `progress-wait --help` lists the probes, the settings and the exit codes. When to use it and how to
