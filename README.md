@@ -53,3 +53,24 @@ jobs:
 The full caller template (triggers, permissions, concurrency) and the readiness rule are
 in Apollo `docs/standards/github-repo-standard.md` Section 8. Change merge behaviour here,
 never in a caller.
+
+## Shared wait: `progress-wait`
+
+`actions/progress-wait` puts one command on the PATH of a job. It waits as long as something makes
+progress and stops early when it failed or is stuck, so a workflow needs no loop with a fixed limit:
+
+```yaml
+- uses: Emkraan/.github/actions/progress-wait@<sha> # vX.Y.Z
+- name: Wait until the pin is on main
+  env:
+    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+  run: >
+    progress-wait until "pr repo=$GITHUB_REPOSITORY head=$BRANCH update=1 main=$STACK:$NEW_TAG"
+    --what "the pin pull request" --stall 45m
+- name: Tests
+  run: progress-wait run --stall 15m -- python3 -m unittest discover -s tests
+```
+
+`progress-wait --help` lists the probes, the settings and the exit codes. When to use it and how to
+set `--stall` is in Apollo `docs/standards/github-actions-monorepo-standard.md`. Change how waiting
+works here, never in a caller.

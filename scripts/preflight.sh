@@ -22,7 +22,7 @@ ALLOW_CLOSING=0                          # 1 = Closes/Fixes #N is a valid PR-bod
 PY_DEPS=()                               # what CI installs for its Python tests (the pinned ruff is added)
 shard_plan() { :; }                      # optional: print a work list of test modules for a directory ($1), one per line
 extra_checks() {                         # repo-specific CI steps: run_unittests <label> <dir> <changed-pattern>, run_step <label> <cmd...>
-  :
+  run_unittests "shared tool tests (CI: Tests of the shared tools)" tests '^(actions/|tests/)'
   # A CI test step that stays in CI (needs a browser, a service, a secret or a heavy runtime) is named, one line each:
   #   # preflight: tests stay in CI: <the CI command>: <browser|service|secret|heavy-runtime>
 }
