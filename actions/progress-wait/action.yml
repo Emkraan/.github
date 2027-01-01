@@ -1,0 +1,12 @@
+name: progress-wait
+description: >-
+  Put the command `progress-wait` on the PATH of this job. It waits for a pull request, a run, a
+  live version or a command as long as that makes progress, and stops when it failed or is stuck.
+  How to use it: `progress-wait --help` and the Apollo GitHub Actions monorepo standard.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        HERE: ${{ github.action_path }}
+      run: echo "$HERE" >> "$GITHUB_PATH"

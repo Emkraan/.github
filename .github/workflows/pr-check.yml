@@ -22,9 +22,23 @@ jobs:
     with:
       runs-on: '["ubuntu-latest"]'
 
+  tools:
+    name: tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tests of the shared tools
+        run: python3 -m unittest discover -s tests
+      # The tool has no .py name, so the shared gate does not see it.
+      - name: Ruff for the tools without a file ending
+        run: |
+          pip install --quiet ruff==0.17.8
+          ruff check actions/progress-wait/progress-wait
+          ruff format --check actions/progress-wait/progress-wait
+
   ci:
     name: ci
-    needs: [base]
+    needs: [base, tools]
     if: always()
     runs-on: ubuntu-latest
     steps:

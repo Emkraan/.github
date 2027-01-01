@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Wait for something in CI or a deploy as long as it makes progress, and stop when it does not.
+
+A fixed limit ends work that is only slow and still waits for work that is dead. This waits on what
+moves instead:
+
+- progress: a check, job or step changes state, a pull request gets a new commit, a version or a
+  container state changes, a command prints or computes. Each one starts the stall clock again;
+- queued is not stuck: the stall clock stands still while the work waits for its turn;
+- failed for good (a red check, a closed pull request, a failed run): stops at once and says what;
+- stuck: nothing moved for --stall. Set it from measured durations: longer than the longest time the
+  work is silent when it is healthy;
+- --max is only the safety net behind all of that, so it is high.
+
+  progress-wait until GOAL [--with PROBE]... [--stall 45m] [--max 4h] [--poll 30s] [--what TEXT]
+  progress-wait run [--stall 15m] [--max 4h] -- COMMAND...
+
+`until` waits for GOAL. Every --with is watched too: it can show progress or fail, but only GOAL can
+finish. A probe is a kind and its settings:
+
+  "pr repo=OWNER/NAME head=BRANCH"     merged. number=N instead of head=; update=1 brings a branch
+                                       that is behind main up to date; main=PATH:TEXT also counts
+                                       when TEXT reached that file on main another way
+  "run repo=OWNER/NAME id=N"           an Actions run succeeded. Or workflow=FILE with sha=SHA, or
+                                       with head=BRANCH: the run for the merge of that pull request
+  "http url=URL field=a.b equals=V"    a JSON field has this value. header=NAME:ENV_VARIABLE;
+                                       and=c:V2 asks for a second field
+  "cmd COMMAND..."                     exit 0 is done, 3 failed for good, 4 waits for its turn,
+                                       anything else not yet. What it prints is its state
+
+GH_TOKEN (or token=ENV_VARIABLE in the probe) reads GitHub: pull requests, checks, actions, contents.
+Exit codes: 0 done, 1 failed, 2 wrong use, 124 stuck, 125 over the limit. `run` gives the exit code
+of the command.
+"""
+
+import argparse
+import base64
+import contextlib
+import dataclasses
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DONE, FAILED, STUCK, OVER = 0, 1, 124, 125
+BAD = ("failure", "timed_out", "cancelled", "startup_failure", "action_required", "stale")
+
+
+def seconds(text) -> float:
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|m|h)?", str(text).strip())
+    if not m:
+        raise argparse.ArgumentTypeError(f"not a duration: {text!r} (like 90s, 15m, 2h)")
+    return float(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[m.group(2) or "s"]
+
+
+def spoken(s: float) -> str:
+    s = int(s)
+    if s < 120:
+        return f"{s} s"
+    return f"{s // 60} min" if s < 7200 else f"{s // 3600} h {s % 3600 // 60} min"
+
+
+@dataclasses.dataclass
+class Look:
+    """What a probe saw. state: done, failed, queued, waiting, or unknown when it could not look.
+    mark: changes when something moved. note: for people."""
+
+    state: str
+    mark: str = ""
+    note: str = ""
+
+
+class Clock:
+    """Decides if a wait goes on. Knows nothing about what is waited for."""
+
+    def __init__(self, stall: float, limit: float, now: float):
+        self.stall, self.limit, self.began, self.moved = stall, limit, now, now
+        self.mark = None
+
+    def step(self, mark, queued: bool, now: float) -> str:
+        """go, stuck or over."""
+        if mark != self.mark or queued:
+            self.mark, self.moved = mark, now
+        if now - self.began >= self.limit:
+            return "over"
+        return "stuck" if now - self.moved >= self.stall else "go"
+
+
+# ---- probes ---------------------------------------------------------------------------------
+
+
+class GitHub:
+    """Reads the REST API. An answer that did not change costs nothing of the hourly budget."""
+
+    def __init__(self, token_env: str):
+        self.token = os.environ.get(token_env) or os.environ.get("GITHUB_TOKEN") or ""
+        self.base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+        self.cache = {}
+
+    def call(self, path: str, method: str = "GET", body=None):
+        req = urllib.request.Request(f"{self.base}{path}", method=method)
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            req.add_header("Content-Type", "application/json")
+        old = self.cache.get(path) if method == "GET" else None
+        if old:
+            req.add_header("If-None-Match", old[0])
+        try:
+            with urllib.request.urlopen(req, data, timeout=30) as r:
+                out = json.loads(r.read() or b"null")
+                if method == "GET" and r.headers.get("ETag"):
+                    self.cache[path] = (r.headers["ETag"], out)
+                return out
+        except urllib.error.HTTPError as e:
+            if e.code == 304 and old:
+                return old[1]
+            raise
+
+
+def jobs_state(jobs: list):
+    """(mark, queued, running names, failed names) of Actions jobs or check runs."""
+    mark, running, queued, bad = [], [], [], []
+    for j in sorted(jobs, key=lambda j: j["id"]):
+        steps = [s["number"] for s in j.get("steps") or [] if s.get("status") == "completed"]
+        mark.append(f"{j['id']}:{j['status']}:{j.get('conclusion')}:{max(steps, default=0)}")
+        if j["status"] == "in_progress":
+            running.append(j["name"])
+        elif j["status"] != "completed":
+            queued.append(j["name"])
+        elif j.get("conclusion") in BAD:
+            bad.append(j["name"])
+    return " ".join(mark), queued, running, bad
+
+
+def counted(queued, running, bad) -> str:
+    parts = [
+        f"{len(names)} {word} ({', '.join(names[:3])}{', ...' if len(names) > 3 else ''})"
+        for names, word in ((running, "running"), (queued, "waiting for a runner"), (bad, "red"))
+        if names
+    ]
+    return ", ".join(parts) or "all checks are finished"
+
+
+class PullRequest:
+    """The pull request is merged. A red check counts once nothing else of the pull request runs
+    and it stayed red for `red` seconds: something may run a lost job again."""
+
+    def __init__(self, gh, repo, head="", number="", update="", main="", red="6m", required="ci"):
+        if not (head or number):
+            raise ValueError("pr needs head= or number=")
+        self.gh, self.repo, self.head, self.number = gh, repo, head, number
+        self.update, self.main, self.required = update, main, required
+        self.red_s, self.red_since, self.updated, self.merge_sha = seconds(red), None, "", ""
+
+    def reached_main(self) -> bool:
+        if not self.main:
+            return False
+        path, _, text = self.main.partition(":")
+        got = self.gh.call(f"/repos/{self.repo}/contents/{urllib.parse.quote(path)}?ref=main")
+        body = base64.b64decode(got["content"]).decode()
+        return re.search(re.escape(text) + r"(?![\w.-])", body) is not None
+
+    def find(self):
+        if not self.number:
+            owner = self.repo.split("/")[0]
+            q = urllib.parse.urlencode(
+                {"head": f"{owner}:{self.head}", "state": "all", "per_page": 1}
+            )
+            rows = self.gh.call(f"/repos/{self.repo}/pulls?{q}")
+            if not rows:
+                return None
+            self.number = rows[0]["number"]
+        return self.gh.call(f"/repos/{self.repo}/pulls/{self.number}")
+
+    def red(self, names, now) -> bool:
+        if not names:
+            self.red_since = None
+            return False
+        if self.red_since is None:
+            self.red_since = now
+        return now - self.red_since >= self.red_s
+
+    def look(self, now: float) -> Look:
+        pr = self.find()
+        if pr is None:
+            if self.reached_main():
+                return Look("done", "main", "main has it already")
+            return Look("waiting", "none", "the pull request is not open yet")
+        name = f"{self.repo}#{self.number}"
+        if pr.get("merged") or pr.get("merged_at"):
+            self.merge_sha = pr.get("merge_commit_sha") or ""
+            return Look("done", "merged", f"{name} is merged")
+        if pr["state"] == "closed":
+            if self.reached_main():
+                return Look("done", "main", f"{name} is closed, but main has it")
+            return Look("failed", "closed", f"{name} was closed without merging")
+        sha, state = pr["head"]["sha"], pr.get("mergeable_state") or "unknown"
+        if state == "behind" and self.update and self.updated != sha:
+            try:
+                body = {"expected_head_sha": sha}
+                self.gh.call(f"/repos/{self.repo}/pulls/{self.number}/update-branch", "PUT", body)
+                print(f"{name} was behind main; updated it", flush=True)
+            except urllib.error.HTTPError as e:
+                print(f"{name} is behind main and GitHub refused the update ({e.code})", flush=True)
+            self.updated = sha
+        if state == "dirty" and self.red(["conflict"], now):
+            if self.reached_main():
+                return Look("done", "main", f"{name} conflicts, but main has it")
+            return Look("failed", "dirty", f"{name} conflicts with main")
+        checks, page = [], 1
+        while True:
+            got = self.gh.call(
+                f"/repos/{self.repo}/commits/{sha}/check-runs?per_page=100&page={page}"
+            )
+            checks += got["check_runs"]
+            if len(checks) >= got["total_count"] or not got["check_runs"]:
+                break
+            page += 1
+        for c in checks:  # a check run of Actions is a job, which says what step it is at
+            if (
+                c["status"] == "in_progress"
+                and (c.get("app") or {}).get("slug") == "github-actions"
+            ):
+                with contextlib.suppress(urllib.error.HTTPError):  # a token without actions: read
+                    job = self.gh.call(f"/repos/{self.repo}/actions/jobs/{c['id']}")
+                    c["steps"] = job.get("steps")
+        mark, queued, running, bad = jobs_state(checks)
+        gate = self.required in bad
+        final = gate or (bad and not queued and not running and state not in ("clean", "unstable"))
+        if state != "dirty" and self.red(bad if final else [], now):
+            return Look("failed", mark, f"{name} has red checks: {', '.join(bad)}")
+        note = f"{name}: {counted(queued, running, bad)}"
+        if state == "dirty":
+            note += ", conflicts with main"
+        # Waiting in line counts only while nothing runs: a running job has to show that it moves.
+        return Look(
+            "queued" if queued and not running else "waiting", f"{sha} {state} {mark}", note
+        )
+
+
+class Run:
+    """An Actions run succeeded. With workflow= it follows the newest run for the commit; a run that
+    a newer one replaced is not a failure, because the newer one carries the change."""
+
+    def __init__(self, gh, repo, id="", workflow="", sha="", head=""):  # noqa: A002
+        if not (id or (workflow and (sha or head))):
+            raise ValueError("run needs id=, or workflow= with sha= or head=")
+        self.gh, self.repo, self.id, self.workflow, self.sha = gh, repo, id, workflow, sha
+        self.pr = PullRequest(gh, repo, head=head) if head else None
+
+    def find(self):
+        if self.id:
+            return self.gh.call(f"/repos/{self.repo}/actions/runs/{self.id}")
+        flow = f"/repos/{self.repo}/actions/workflows/{self.workflow}/runs"
+        rows = self.gh.call(f"{flow}?head_sha={self.sha}&per_page=1")["workflow_runs"]
+        if rows and rows[0].get("conclusion") == "cancelled":
+            newer = self.gh.call(f"{flow}?branch={rows[0]['head_branch']}&per_page=1")[
+                "workflow_runs"
+            ]
+            if newer and newer[0]["id"] > rows[0]["id"]:
+                return newer[0]
+        return rows[0] if rows else None
+
+    def look(self, now: float) -> Look:
+        if self.pr and not self.sha:
+            pr = self.pr.find()
+            if not pr or not pr.get("merged_at"):
+                return Look("waiting", "unmerged", "")
+            self.sha = pr["merge_commit_sha"]
+        run = self.find()
+        if not run:
+            return Look("waiting", "none", f"{self.workflow} has not started")
+        if run["status"] == "completed":
+            good = run["conclusion"] in ("success", "skipped", "neutral")
+            note = f"{run['name']} {'succeeded' if good else 'ended as ' + str(run['conclusion'])}"
+            note += f" ({run['html_url']})"
+            return Look("done" if good else "failed", f"{run['id']} {run['conclusion']}", note)
+        jobs = self.gh.call(f"/repos/{self.repo}/actions/runs/{run['id']}/jobs?per_page=100")[
+            "jobs"
+        ]
+        mark, queued, running, bad = jobs_state(jobs)
+        state = "queued" if (queued or not jobs) and not running else "waiting"
+        return Look(state, f"{run['id']} {mark}", f"{run['name']}: {counted(queued, running, bad)}")
+
+
+class Http:
+    """A JSON answer has the wanted value. Every other answer, and none at all, is a state too: an
+    app that goes from its old version to no answer to the new one is moving."""
+
+    def __init__(self, url, field="", equals="", header="", **more):
+        self.url, self.wants = url, []
+        if field:
+            self.wants.append((field, equals))
+        if more.get("and"):
+            self.wants.append(tuple(more["and"].split(":", 1)))
+        if set(more) - {"and"}:
+            raise ValueError(f"http does not know {sorted(set(more) - {'and'})}")
+        self.headers = {}
+        if header:
+            name, _, env = header.partition(":")
+            if not os.environ.get(env):
+                raise ValueError(f"{env} is empty, so the {name} header cannot be sent")
+            self.headers[name] = os.environ[env]
+
+    def look(self, now: float) -> Look:
+        req = urllib.request.Request(self.url, headers=self.headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            return Look("waiting", f"http {e.code}", f"answers {e.code}")
+        except OSError:
+            return Look("waiting", "down", "does not answer")
+        if not self.wants:
+            return Look("done", "up", "answers")
+        seen = []
+        for field, _want in self.wants:
+            try:
+                value = json.loads(raw)
+                for part in field.split("."):
+                    value = value[part]
+            except (ValueError, KeyError, TypeError):
+                value = None
+            seen.append(value if isinstance(value, str) else json.dumps(value))
+        note = ", ".join(f"{f} is {v}" for (f, _), v in zip(self.wants, seen, strict=True))
+        good = all(v == want for (_, want), v in zip(self.wants, seen, strict=True))
+        return Look("done" if good else "waiting", note, note)
+
+
+class Command:
+    STATES = {0: "done", 3: "failed", 4: "queued"}
+
+    def __init__(self, argv: list):
+        if not argv:
+            raise ValueError("cmd needs a command")
+        self.argv = argv
+
+    def look(self, now: float) -> Look:
+        try:
+            got = subprocess.run(self.argv, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return Look("unknown", "", f"{self.argv[0]} did not answer in 5 minutes")
+        said = got.stdout.strip()
+        last = (said or got.stderr.strip()).splitlines()
+        return Look(self.STATES.get(got.returncode, "waiting"), said, last[-1] if last else "")
+
+
+def probe(spec: str):
+    kind, *rest = shlex.split(spec)
+    if kind == "cmd":
+        return Command(rest)
+    kinds = {"pr": PullRequest, "run": Run, "http": Http}
+    if kind not in kinds or any("=" not in r for r in rest):
+        raise ValueError(f"not a probe: {spec!r}")
+    opts = dict(r.split("=", 1) for r in rest)
+    if kind == "http":
+        return Http(**opts)
+    return kinds[kind](GitHub(opts.pop("token", "GH_TOKEN")), **opts)
+
+
+# ---- until ----------------------------------------------------------------------------------
+
+
+def until(goal, others, what, stall, limit, poll, clock=time.monotonic, sleep=time.sleep) -> int:
+    probes = [goal, *others]
+    marks, said, told = [""] * len(probes), None, clock()
+    watch = Clock(stall, limit, clock())
+    print(
+        f"Waiting for {what}. Stops when nothing moves for {spoken(stall)}, "
+        f"and after {spoken(limit)} at the latest.",
+        flush=True,
+    )
+    while True:
+        now, looks = clock(), []
+        for i, p in enumerate(probes):
+            try:
+                look = p.look(now)
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                # Not being able to look says nothing about the work: the last state stands.
+                look = Look("unknown", "", f"cannot look: {type(e).__name__} {e}"[:200])
+            if look.state != "unknown":
+                marks[i] = f"{look.state} {look.mark}"
+            looks.append(look)
+        note = "; ".join(dict.fromkeys(x.note for x in looks if x.note)) or "nothing to see yet"
+        waited = spoken(now - watch.began)
+        if looks[0].state == "done":
+            print(f"Done after {waited}: {looks[0].note or what}", flush=True)
+            return DONE
+        failed = [x.note for x in looks if x.state == "failed"]
+        if failed:
+            print(f"::error::{what}: failed after {waited}: {'; '.join(failed)}", flush=True)
+            return FAILED
+        queued = any(x.state == "queued" for x in looks)
+        step = watch.step(tuple(marks), queued, now)
+        if step == "stuck":
+            print(
+                f"::error::{what}: stuck. Nothing moved for {spoken(now - watch.moved)}, "
+                f"{waited} in all. Last seen: {note}",
+                flush=True,
+            )
+            return STUCK
+        if step == "over":
+            print(
+                f"::error::{what}: not done after {waited}, the limit. Last seen: {note}",
+                flush=True,
+            )
+            return OVER
+        if note != said or now - told >= 300:
+            print(f"  {waited}: {note}", flush=True)
+            said, told = note, now
+        sleep(min(poll, stall / 3))
+
+
+# ---- run ------------------------------------------------------------------------------------
+
+
+def processes() -> dict:
+    """pid -> (parent, CPU seconds, command) of every process of this machine."""
+    out = {}
+    if os.path.exists("/proc/self/stat"):
+        tick = os.sysconf("SC_CLK_TCK")
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    rest = f.read().rpartition(")")[2].split()
+                with open(f"/proc/{pid}/cmdline") as f:
+                    cmd = f.read().replace("\0", " ").strip()
+            except (OSError, UnicodeDecodeError):
+                continue  # it ended while we looked
+            out[int(pid)] = (int(rest[1]), (int(rest[11]) + int(rest[12])) / tick, cmd)
+        return out
+    got = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid=,time=,args="], capture_output=True, text=True, check=False
+    )
+    for line in got.stdout.splitlines():
+        m = re.match(r"\s*(\d+)\s+(\d+)\s+(?:(\d+)-)?([\d:.]+)\s+(.*)", line)
+        if m:
+            cpu = 0.0
+            for part in m.group(4).split(":"):
+                cpu = cpu * 60 + float(part)
+            out[int(m.group(1))] = (int(m.group(2)), cpu + 86400 * int(m.group(3) or 0), m.group(5))
+    return out
+
+
+def family(root: int, every: dict) -> list:
+    kids = {}
+    for pid, (parent, _cpu, _cmd) in every.items():
+        kids.setdefault(parent, []).append(pid)
+    todo, out = [root], []
+    while todo:
+        pid = todo.pop()
+        if pid in every:
+            out.append(pid)
+        todo += kids.get(pid, [])
+    return out
+
+
+def run(argv, stall, limit, busy=0.05) -> int:
+    """Runs the command and passes its output on. It moves while it prints, or while it and its
+    children use more than `busy` of one CPU."""
+    child = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
+    )
+    for sig in (signal.SIGTERM, signal.SIGINT):  # a cancelled job ends the command too
+        signal.signal(sig, lambda s, _f: os.killpg(child.pid, s))
+    lines = [0]
+
+    def copy():
+        while chunk := os.read(child.stdout.fileno(), 65536):
+            lines[0] += 1
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+
+    reader = threading.Thread(target=copy, daemon=True)
+    reader.start()
+    watch, look_every = Clock(stall, limit, time.monotonic()), max(min(stall / 6, 30.0), 0.2)
+    used, moves, at = {}, 0, time.monotonic()
+    while True:
+        try:
+            code = child.wait(look_every)
+            reader.join(10)  # a process it left behind may hold the output open for ever
+            return code if code >= 0 else 128 - code
+        except subprocess.TimeoutExpired:
+            pass
+        now, every = time.monotonic(), processes()
+        cpu = {pid: every[pid][1] for pid in family(child.pid, every)}
+        # CPU time is counted in steps of up to a second, so the share is taken over the time since it last moved.
+        spent = sum(max(0.0, c - used.get(pid, 0.0)) for pid, c in cpu.items())
+        if spent >= max(busy * (now - at), 0.01):
+            moves, used, at = moves + 1, cpu, now
+        step = watch.step((lines[0], moves), False, now)
+        if step == "go":
+            continue
+        why = (
+            f"stuck. It printed nothing and used no CPU for {spoken(now - watch.moved)}"
+            if step == "stuck"
+            else f"not done after {spoken(limit)}, the limit"
+        )
+        print(f"\n::error::{shlex.join(argv)[:160]}: {why}. It was running:", flush=True)
+        alive = family(child.pid, every)
+        for pid in alive:
+            print(f"  {pid}  {every[pid][1]:.0f} s CPU  {every[pid][2][:160]}", flush=True)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for pid in family(child.pid, processes()) or alive:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, sig)
+            try:
+                child.wait(15)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return STUCK if step == "stuck" else OVER
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    command = []
+    if "--" in argv:
+        at = argv.index("--")
+        argv, command = argv[:at], argv[at + 1 :]
+    ap = argparse.ArgumentParser(
+        prog="progress-wait", description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
+    sub = ap.add_subparsers(dest="mode", required=True)
+    u = sub.add_parser("until")
+    u.add_argument("goal")
+    u.add_argument("--with", dest="others", action="append", default=[])
+    u.add_argument("--what", default="")
+    u.add_argument("--poll", type=seconds, default=30.0)
+    r = sub.add_parser("run")
+    for p, stall in ((u, "45m"), (r, "15m")):
+        p.add_argument("--stall", type=seconds, default=seconds(stall))
+        p.add_argument("--max", dest="limit", type=seconds, default=seconds("4h"))
+    args = ap.parse_args(argv)
+    if (args.mode == "run") != bool(command):
+        ap.error("run needs -- COMMAND, and until takes none")
+    if args.mode == "run":
+        return run(command, args.stall, args.limit)
+    try:
+        goal, others = probe(args.goal), [probe(s) for s in args.others]
+    except (TypeError, ValueError, argparse.ArgumentTypeError) as e:
+        ap.error(str(e))
+    return until(goal, others, args.what or args.goal, args.stall, args.limit, args.poll)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
